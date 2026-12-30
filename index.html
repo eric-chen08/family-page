@@ -1,1 +1,91 @@
-<!DOCTYPE html><meta charset="utf-8"><meta name="color-scheme" content="dark"><meta name="robots" content="noindex"><title>Private page</title><body style="background:#0e1014">
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark">
+<meta name="robots" content="noindex, nofollow">
+<meta name="referrer" content="no-referrer">
+<title>Private page</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Crect width='100' height='100' rx='22' fill='%231d212b'/%3E%3Cpath d='M28 34h44M28 50h44M28 66h28' stroke='%237aa2f7' stroke-width='8' stroke-linecap='round'/%3E%3C/svg%3E">
+<style>
+:root { color-scheme: dark; }
+html, body { margin: 0; background: #0e1014; color: #e7e9ef; font: 17px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
+#boot { max-width: 460px; margin: 22vh auto 0; padding: 0 24px; text-align: center; color: #8a92a6; }
+#boot button { margin-top: 16px; font: inherit; font-weight: 600; background: #7aa2f7; color: #0b1020; border: 0; border-radius: 10px; padding: 10px 18px; }
+</style>
+</head>
+<body>
+<div id="boot">Opening…</div>
+<script>
+//everything this page shows is encrypted; the key is the part of the link after the # and is never sent anywhere.
+//the same boxes as command-center/app/tools/sealbox.py: iv (16) + AES-256-CBC of gzip + HMAC-SHA256 over label, iv and bytes
+(function () {
+  var enc = new TextEncoder(), dec = new TextDecoder(), S = crypto.subtle, STORE = "private-page-key";
+  function unb64(t) { t = t.replace(/-/g, "+").replace(/_/g, "/"); var b = atob(t), a = new Uint8Array(b.length); for (var i = 0; i < b.length; i++) a[i] = b.charCodeAt(i); return a; }
+  function b64(a) { var s = ""; for (var i = 0; i < a.length; i += 8192) s += String.fromCharCode.apply(null, a.subarray(i, i + 8192)); return btoa(s).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, ""); }
+  function join() { var n = 0, i, a = arguments, at = 0; for (i = 0; i < a.length; i++) n += a[i].length; var o = new Uint8Array(n); for (i = 0; i < a.length; i++) { o.set(a[i], at); at += a[i].length; } return o; }
+  async function through(kind, data) { return new Uint8Array(await new Response(new Blob([data]).stream().pipeThrough(kind)).arrayBuffer()); }
+  async function keys(raw) {
+    var h = { name: "HMAC", hash: "SHA-256" }, root = await S.importKey("raw", raw, h, false, ["sign"]);
+    var e = await S.sign("HMAC", root, enc.encode("enc")), m = await S.sign("HMAC", root, enc.encode("mac"));
+    return { enc: await S.importKey("raw", e, "AES-CBC", false, ["encrypt", "decrypt"]), mac: await S.importKey("raw", m, h, false, ["sign", "verify"]) };
+  }
+  async function unseal(k, label, box) {
+    var body = box.subarray(0, box.length - 32), tag = box.subarray(box.length - 32);
+    if (box.length < 64 || !(await S.verify("HMAC", k.mac, tag, join(enc.encode(label + "\0"), body)))) throw new Error("wrong key");
+    return dec.decode(await through(new DecompressionStream("gzip"), await S.decrypt({ name: "AES-CBC", iv: body.subarray(0, 16) }, k.enc, body.subarray(16))));
+  }
+  async function seal(k, label, text) {
+    var iv = crypto.getRandomValues(new Uint8Array(16)), body = join(iv, new Uint8Array(await S.encrypt({ name: "AES-CBC", iv: iv }, k.enc, await through(new CompressionStream("gzip"), enc.encode(text)))));
+    return b64(join(body, new Uint8Array(await S.sign("HMAC", k.mac, join(enc.encode(label + "\0"), body)))));
+  }
+  function say(text, again) {
+    var b = document.getElementById("boot"); if (!b) return;
+    b.textContent = text;
+    if (again) { var x = document.createElement("button"); x.textContent = "Try again"; x.onclick = function () { location.reload(); }; b.appendChild(document.createElement("br")); b.appendChild(x); }
+  }
+  async function get(path) { var r = await fetch(path, { cache: "no-store" }); if (!r.ok) { var e = new Error("http " + r.status); e.status = r.status; throw e; } return r; }
+  var P = window.PAGE = { key: "", who: "", k: null, v: 0, at: "", inbox: null, files: {}, parts: {}, b64: b64 };
+  P.seal = function (label, text) { return seal(P.k, label, text); };
+  P.unseal = function (label, box) { return unseal(P.k, label, unb64(box)); };
+  //whether a newer copy is out (cheap: one small file)
+  P.newer = async function () { var j = await (await get("k.json?t=" + Date.now())).json(); return j.v !== P.v; };
+  //fetch what changed since the last time; the first time that is everything. returns the names of the parts that changed
+  P.load = async function () {
+    for (var turn = 0; ; turn++) {
+      try {
+        var j = await (await get("k.json?t=" + Date.now())).json(), mine = null, own = await keys(unb64(P.key));
+        for (var i = 0; i < j.k.length && !mine; i++) { try { mine = JSON.parse(await unseal(own, "key", unb64(j.k[i]))); } catch (e) {} }
+        if (!mine) { var w = new Error("wrong key"); w.wrong = true; throw w; }
+        var k = await keys(unb64(mine.dk)), idx = JSON.parse(await unseal(k, "index", new Uint8Array(await (await get("p/" + j.i)).arrayBuffer())));
+        var names = Object.keys(idx.parts).filter(function (n) { return P.files[n] !== idx.parts[n]; });
+        var got = await Promise.all(names.map(async function (n) { return JSON.parse(await unseal(k, "part:" + n, new Uint8Array(await (await fetch("p/" + idx.parts[n]).then(function (r) { if (!r.ok) { var e = new Error("http"); e.status = r.status; throw e; } return r; })).arrayBuffer()))); }));
+        names.forEach(function (n, x) { P.parts[n] = got[x]; });
+        Object.keys(P.parts).forEach(function (n) { if (!idx.parts[n]) delete P.parts[n]; });
+        P.files = idx.parts; P.k = k; P.who = mine.who; P.v = idx.v; P.at = idx.at; P.inbox = idx.inbox;
+        return names;
+      } catch (e) {
+        //a new copy landed between two fetches: start over
+        if (e.wrong || turn >= 3) throw e;
+        await new Promise(function (r) { setTimeout(r, 700 * (turn + 1)); });
+      }
+    }
+  };
+  async function start() {
+    if (!S || !window.DecompressionStream) { say("This browser is too old to open the page. Update it, or open the link on another device."); return; }
+    P.key = location.hash.slice(1).split("/")[0];
+    try { if (/^[\w-]{43}$/.test(P.key)) localStorage.setItem(STORE, P.key); else P.key = localStorage.getItem(STORE) || ""; } catch (e) {}
+    if (!/^[\w-]{43}$/.test(P.key)) { say("This page opens only with its full link. Ask for the link again."); return; }
+    try { await P.load(); }
+    catch (e) { say(e.wrong ? "This link does not work any more. Ask for the new one." : "The page could not be loaded. Check the internet connection.", !e.wrong); return; }
+    var css = document.createElement("style"), js = document.createElement("script");
+    css.textContent = P.parts.app.css; js.textContent = P.parts.app.js;
+    document.getElementById("boot").remove();
+    document.head.appendChild(css); document.body.appendChild(js);
+  }
+  start();
+})();
+</script>
+</body>
+</html>

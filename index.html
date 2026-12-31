@@ -51,6 +51,11 @@ html, body { margin: 0; background: #0e1014; color: #e7e9ef; font: 17px/1.5 -app
   P.unseal = function (label, box) { return unseal(P.k, label, unb64(box)); };
   //whether a newer copy is out (cheap: one small file)
   P.newer = async function () { var j = await (await get("k.json?t=" + Date.now())).json(); return j.v !== P.v; };
+  async function part(k, n, file) {
+    var r = await fetch("p/" + file); if (!r.ok) throw new Error("http " + r.status);
+    return JSON.parse(await unseal(k, "part:" + n, new Uint8Array(await r.arrayBuffer())));
+  }
+  P.part = async function (n) { if (!P.parts[n]) P.parts[n] = await part(P.k, n, P.files[n]); return P.parts[n]; };
   //fetch what changed since the last time; the first time that is everything. returns the names of the parts that changed
   P.load = async function () {
     for (var turn = 0; ; turn++) {
@@ -59,8 +64,9 @@ html, body { margin: 0; background: #0e1014; color: #e7e9ef; font: 17px/1.5 -app
         for (var i = 0; i < j.k.length && !mine; i++) { try { mine = JSON.parse(await unseal(own, "key", unb64(j.k[i]))); } catch (e) {} }
         if (!mine) { var w = new Error("wrong key"); w.wrong = true; throw w; }
         var k = await keys(unb64(mine.dk)), idx = JSON.parse(await unseal(k, "index", new Uint8Array(await (await get("p/" + j.i)).arrayBuffer())));
-        var names = Object.keys(idx.parts).filter(function (n) { return P.files[n] !== idx.parts[n]; });
-        var got = await Promise.all(names.map(async function (n) { return JSON.parse(await unseal(k, "part:" + n, new Uint8Array(await (await fetch("p/" + idx.parts[n]).then(function (r) { if (!r.ok) { var e = new Error("http"); e.status = r.status; throw e; } return r; })).arrayBuffer()))); }));
+        //research (r:) and examples (x:) come when they are opened
+        var names = Object.keys(idx.parts).filter(function (n) { return P.files[n] !== idx.parts[n] && (P.parts[n] || !/^[rx]:/.test(n)); });
+        var got = await Promise.all(names.map(function (n) { return part(k, n, idx.parts[n]); }));
         names.forEach(function (n, x) { P.parts[n] = got[x]; });
         Object.keys(P.parts).forEach(function (n) { if (!idx.parts[n]) delete P.parts[n]; });
         P.files = idx.parts; P.k = k; P.who = mine.who; P.v = idx.v; P.at = idx.at; P.inbox = idx.inbox;
